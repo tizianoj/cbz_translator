@@ -1,0 +1,6 @@
+{
+  "engine_url": "YOUR_ENGINE_URL",
+  "api_key": "YOUR_API_KEY",
+  "model": "qwen3-vl",
+  "prompt": "Individua tutti i balloon e le didascalie con testo in questa pagina di fumetto. Traduci il testo di ciascuno in italiano naturale e colloquiale. Restituisci ESCLUSIVAMENTE un array JSON valido:\n[{\"bbox_2d\": [x_min, y_min, x_max, y_max], \"it\": \"testo tradotto\"}]\nCoordinate normalizzate 0-1000."
+}

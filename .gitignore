@@ -1,0 +1,11 @@
+venv
+.venv
+.vscode
+.DS_Store
+downloads
+batch_update.*
+*.log
+debug.html
+debug-chap.html
+__pycache__
+config.json

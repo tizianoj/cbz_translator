@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+repo_root = Path(__file__).resolve().parent.parent
+source_path = repo_root / "config.json"
+template_path = repo_root / "config.example.json"
+
+if not source_path.is_file():
+    raise SystemExit(0)
+
+try:
+    config = json.loads(source_path.read_text(encoding="utf-8"))
+    config["engine_url"] = "YOUR_ENGINE_URL"
+    config["api_key"] = "YOUR_API_KEY"
+    template_path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["git", "add", "--", str(template_path.relative_to(repo_root))],
+        cwd=repo_root,
+        check=True,
+    )
+except (OSError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+    print(f"pre-commit: impossibile aggiornare config.example.json: {error}", file=sys.stderr)
+    raise SystemExit(1)
