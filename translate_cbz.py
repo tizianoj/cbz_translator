@@ -1,4 +1,5 @@
 import base64
+import argparse
 import io
 import json
 import os
@@ -15,19 +16,20 @@ with CONFIG_PATH.open(encoding="utf-8") as config_file:
 
 client = OpenAI(base_url=CONFIG["engine_url"], api_key=CONFIG["api_key"])
 MODEL = CONFIG["model"]
-PROMPT = CONFIG["prompt"]
+TARGET_LANGUAGE = CONFIG["target_language"]
+PROMPT = CONFIG["prompt"].replace("{target_language}", TARGET_LANGUAGE)
 
-IPAD_10_PORTRAIT_WIDTH = 1640   # Pagina singola (verticale)
-IPAD_10_LANDSCAPE_WIDTH = 2360  # Doppia pagina (orizzontale)
-VLM_INPUT_SIZE = 1024           # Risoluzione quadrata per Qwen3-VL
-#FONT_PATH = "arial.ttf"         # Sostituisci con un font fumetti (es. WildWords.ttf / Komika.ttf)
-FONT_PATH = str(Path(__file__).parent / "fonts" / "animace2_reg.otf") # Font fumetti incluso nel progetto
+PORTRAIT_WIDTH = 1640   # Single portrait page
+LANDSCAPE_WIDTH = 2360  # Double-page spread
+VLM_INPUT_SIZE = 1024           # Square input size for Qwen3-VL
+#FONT_PATH = "arial.ttf"         # Replace with a comic font (e.g. WildWords.ttf / Komika.ttf)
+FONT_PATH = str(Path(__file__).parent / "fonts" / "animace2_reg.otf") # Comic font included in the project
 
 
 def resize_for_ipad(img: Image.Image) -> Image.Image:
     w, h = img.size
-    # Se la pagina è orizzontale (doppia pagina), usa la larghezza landscape dell'iPad
-    target_width = IPAD_10_LANDSCAPE_WIDTH if w >= h else IPAD_10_PORTRAIT_WIDTH
+    # Use the iPad landscape width for horizontal (double-page) images
+    target_width = LANDSCAPE_WIDTH if w >= h else PORTRAIT_WIDTH
     
     if w == target_width:
         return img
@@ -42,7 +44,7 @@ def encode_for_vlm(img: Image.Image, size: int = VLM_INPUT_SIZE) -> str:
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: int, font_path: str):
-    """Trova la dimensione massima del font che fa stare il testo nel box."""
+    """Find the largest font size that fits the text inside the box."""
     padding = 8
     max_w = max(10, box_w - padding * 2)
     max_h = max(10, box_h - padding * 2)
@@ -75,18 +77,18 @@ def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: i
         if text_w <= max_w and text_h <= max_h:
             return wrapped_text, font, text_w, text_h
 
-    # Fallback al font minimo
+    # Fall back to the smallest font size
     font = ImageFont.truetype(font_path, size=12)
     return text, font, max_w, max_h
 
 def process_image(image_path: Path, output_path: Path):
     raw_img = Image.open(image_path).convert("RGB")
     
-    # 1. Porta subito la pagina alla risoluzione Retina dell'iPad 10
+    # 1. Resize the page to the iPad 10 Retina resolution
     ipad_img = resize_for_ipad(raw_img)
     orig_w, orig_h = ipad_img.size
 
-    # 2. Crea copia quadrata ridotta per Qwen3-VL
+    # 2. Create a reduced square copy for Qwen3-VL
     b64_img = encode_for_vlm(ipad_img)
 
     response = client.chat.completions.create(
@@ -108,14 +110,14 @@ def process_image(image_path: Path, output_path: Path):
     try:
         balloons = json.loads(raw_json)
     except json.JSONDecodeError:
-        # Se il modello non trova testo o fallisce il parsing, salva la pagina ridimensionata
+        # If no text is found or parsing fails, save the resized page
         ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
         return
 
     draw = ImageDraw.Draw(ipad_img)
 
     for b in balloons:
-        if "bbox_2d" not in b or not b.get("it"):
+        if "bbox_2d" not in b or not b.get("translation"):
             continue
         x1, y1, x2, y2 = b["bbox_2d"]
         px1 = int(x1 / 1000 * orig_w)
@@ -128,11 +130,11 @@ def process_image(image_path: Path, output_path: Path):
         if box_w < 15 or box_h < 15:
             continue
 
-        # Cancella il testo originale
+        # Clear the original text
         draw.rectangle([px1, py1, px2, py2], fill="white")
 
-        # Adatta e centra il testo tradotto nel box
-        wrapped_text, font, text_w, text_h = wrap_and_fit_text(draw, b["it"], box_w, box_h, FONT_PATH)
+        # Fit and center the translated text inside the box
+        wrapped_text, font, text_w, text_h = wrap_and_fit_text(draw, b["translation"], box_w, box_h, FONT_PATH)
         text_x = px1 + (box_w - text_w) // 2
         text_y = py1 + (box_h - text_h) // 2
         draw.multiline_text((text_x, text_y), wrapped_text, fill="black", font=font, align="center", spacing=4)
@@ -159,7 +161,59 @@ def translate_cbz(cbz_path: str, output_cbz_path: str):
             for out_img in sorted(Path(tmp_out).glob("*.jpg")):
                 zf_out.write(out_img, arcname=out_img.name)
 
-    print(f"Fatto! Salvato in: {output_cbz_path}")
+def get_output_path(input_path: Path, output_path: Path | None = None) -> Path:
+    if output_path is not None:
+        return output_path
+    return input_path.with_name(f"{input_path.stem} [{TARGET_LANGUAGE}]{input_path.suffix}")
 
-# Esempio:
-# translate_cbz("Volume_01.cbz", "Volume_01_ITA_iPad.cbz")
+
+def translate_to_output(input_path: Path, output_path: Path) -> None:
+    with tempfile.NamedTemporaryFile(
+        dir=output_path.parent,
+        prefix=f".{output_path.stem}.",
+        suffix=f".tmp{output_path.suffix}",
+        delete=False,
+    ) as temp_file:
+        temporary_path = Path(temp_file.name)
+
+    try:
+        translate_cbz(str(input_path), str(temporary_path))
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Translate the pages of a CBZ archive.")
+    parser.add_argument("input", type=Path, help="CBZ archive to translate")
+    parser.add_argument("output", type=Path, nargs="?", help="Destination CBZ archive")
+    parser.add_argument(
+        "--in-place",
+        action="store_true",
+        help="replace the input file only after successful generation",
+    )
+    args = parser.parse_args()
+
+    if not args.input.is_file():
+        parser.error(f"input file does not exist: {args.input}")
+
+    if args.in_place:
+        if args.output is not None:
+            parser.error("--in-place must be used without an output file")
+        output_path = args.input
+    else:
+        output_path = get_output_path(args.input, args.output)
+        if args.input.resolve() == output_path.resolve():
+            parser.error("input and output must differ unless --in-place is specified")
+
+    try:
+        translate_to_output(args.input, output_path)
+    except Exception as error:
+        parser.exit(1, f"Translation failed: {error}\n")
+
+    print(f"Done! Saved to: {output_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
