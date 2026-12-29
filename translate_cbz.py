@@ -77,6 +77,37 @@ LANDSCAPE_WIDTH = 2360  # Double-page spread
 VLM_INPUT_SIZE = 1024           # Square input size for Qwen3-VL
 #FONT_PATH = "arial.ttf"         # Replace with a comic font (e.g. WildWords.ttf / Komika.ttf)
 FONT_PATH = str(Path(__file__).parent / "fonts" / "animeace2_reg.otf") # Comic font included in the project
+TEXT_FIT_INSET_RATIO = 0.05
+
+
+def text_font_scale(box_width: int, box_height: int) -> float:
+    aspect_ratio = box_width / box_height
+    return max(0.7, 1 - max(0, 0.95 - aspect_ratio) * 1.5)
+
+
+def mask_centroid(mask: Image.Image) -> tuple[float, float]:
+    sample_width = min(mask.width, 64)
+    sample_height = min(mask.height, 64)
+    sample = mask.resize(
+        (sample_width, sample_height),
+        Image.Resampling.BOX,
+    )
+    pixels = sample.load()
+    weight_total = 0
+    x_total = 0
+    y_total = 0
+    for y in range(sample_height):
+        for x in range(sample_width):
+            weight = pixels[x, y]
+            weight_total += weight
+            x_total += (x + 0.5) * weight
+            y_total += (y + 0.5) * weight
+    if weight_total == 0:
+        return mask.width / 2, mask.height / 2
+    return (
+        x_total / weight_total * mask.width / sample_width,
+        y_total / weight_total * mask.height / sample_height,
+    )
 
 
 def resize_for_ipad(img: Image.Image) -> Image.Image:
@@ -225,7 +256,8 @@ def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: i
             lines.append(current_line)
         return "\n".join(lines)
 
-    for font_size in range(44, 7, -2):
+    max_font_size = max(8, round(44 * text_font_scale(box_w, box_h)))
+    for font_size in range(max_font_size, 7, -2):
         font = ImageFont.truetype(font_path, size=font_size)
         wrapped_text = wrap_text(font)
         text_bbox = draw.multiline_textbbox((0, 0), wrapped_text, font=font, align="center", spacing=4)
@@ -369,6 +401,26 @@ def detect_white_balloon_region(
     return crop_x1, crop_y1, crop_x2, crop_y2, balloon_mask
 
 
+def create_oval_label_mask(
+    image_size: tuple[int, int],
+    text_box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int, Image.Image]:
+    x1, y1, x2, y2 = text_box
+    box_width, box_height = x2 - x1, y2 - y1
+    padding_x = max(4, round(box_width * 0.18))
+    padding_y = max(4, round(box_height * 0.25))
+    fill_x1 = max(0, x1 - padding_x)
+    fill_y1 = max(0, y1 - padding_y)
+    fill_x2 = min(image_size[0], x2 + padding_x)
+    fill_y2 = min(image_size[1], y2 + padding_y)
+    mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
+    ImageDraw.Draw(mask).ellipse(
+        (0, 0, mask.width - 1, mask.height - 1),
+        fill=255,
+    )
+    return fill_x1, fill_y1, fill_x2, fill_y2, mask
+
+
 def parse_json_response(raw_response: str):
     raw_json = raw_response.strip()
     if raw_json.startswith("```"):
@@ -413,24 +465,34 @@ def match_balloon_geometry(
     translations: list[dict[str, object]],
     regions: list[dict[str, object]],
 ) -> tuple[list[dict[str, object]], int]:
-    valid_regions = [
-        region
-        for region in regions
-        if (
-            region.get("kind") == "speech_bubble"
-            or region.get("kind") == "narrative_caption"
-        )
-        and is_valid_normalized_bbox(region.get("bbox_2d"))
-        and is_valid_normalized_polygon(region.get("bubble_polygon"))
-    ]
+    valid_regions = []
+    for region in regions:
+        region_kind = region.get("kind")
+        if not is_valid_normalized_bbox(region.get("bbox_2d")):
+            continue
+        if region_kind == "technique_label":
+            valid_regions.append(region)
+        elif (
+            (region_kind == "speech_bubble" or region_kind == "narrative_caption")
+            and is_valid_normalized_polygon(region.get("bubble_polygon"))
+        ):
+            valid_regions.append(region)
+
     matches = []
     for translation_index, translation in enumerate(translations):
+        translation_kind = translation.get("kind")
         text_box = translation.get("bbox_2d")
         if not is_valid_normalized_bbox(text_box):
             continue
         tx1, ty1, tx2, ty2 = text_box
         text_area = (tx2 - tx1) * (ty2 - ty1)
         for region_index, region in enumerate(valid_regions):
+            region_kind = region.get("kind")
+            if translation_kind == "technique_label":
+                if region_kind != "technique_label":
+                    continue
+            elif region_kind != "speech_bubble" and region_kind != "narrative_caption":
+                continue
             rx1, ry1, rx2, ry2 = region["bbox_2d"]
             intersection_width = max(0, min(tx2, rx2) - max(tx1, rx1))
             intersection_height = max(0, min(ty2, ry2) - max(ty1, ry1))
@@ -471,8 +533,13 @@ def match_balloon_geometry(
         if region is None:
             continue
         matched = dict(translation)
+        matched["kind"] = region["kind"]
         matched["bbox_2d"] = list(region["bbox_2d"])
-        matched["bubble_polygon"] = [list(point) for point in region["bubble_polygon"]]
+        matched["bubble_polygon"] = (
+            None
+            if region["kind"] == "technique_label"
+            else [list(point) for point in region["bubble_polygon"]]
+        )
         matched_translations.append(matched)
 
     return matched_translations, len(translations) - len(matched_translations)
@@ -653,63 +720,74 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
         if box_w < 15 or box_h < 15:
             continue
 
-        layout_x1, layout_y1, layout_x2, layout_y2 = px1, py1, px2, py2
         bubble_polygon = scale_polygon(b.get("bubble_polygon"), orig_w, orig_h)
-        segmented_region = detect_white_balloon_region(
-            ipad_img, (px1, py1, px2, py2)
-        )
-        if segmented_region is not None:
-            fill_x1, fill_y1, fill_x2, fill_y2, fill_mask = segmented_region
-            mask_bounds = fill_mask.getbbox()
-            if mask_bounds is None:
-                continue
-            mask_center_x = fill_x1 + (mask_bounds[0] + mask_bounds[2]) / 2
-            mask_center_y = fill_y1 + (mask_bounds[1] + mask_bounds[3]) / 2
-            layout_x1 = round(mask_center_x - box_w / 2)
-            layout_y1 = round(mask_center_y - box_h / 2)
-            layout_x2 = layout_x1 + box_w
-            layout_y2 = layout_y1 + box_h
-            feather_radius = max(1.0, min(box_w, box_h) * 0.01)
-            fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
-        elif bubble_polygon is not None:
-            bubble_polygon = smooth_polygon(bubble_polygon)
-            fill_x1, fill_y1, fill_x2, fill_y2 = px1, py1, px2, py2
-            fill_mask = Image.new("L", (box_w, box_h), 0)
-            mask_draw = ImageDraw.Draw(fill_mask)
-            mask_draw.polygon(
-                [(x - px1, y - py1) for x, y in bubble_polygon],
-                fill=255,
+        layout_x1, layout_y1, layout_x2, layout_y2 = px1, py1, px2, py2
+        if b.get("kind") == "technique_label":
+            fill_x1, fill_y1, fill_x2, fill_y2, fill_mask = create_oval_label_mask(
+                ipad_img.size, (px1, py1, px2, py2)
             )
-            if fill_mask.getbbox() is None:
-                continue
-            fill_margin = max(2, round(min(box_w, box_h) * 0.05))
-            fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(fill_margin * 0.7))
-            fill_mask = fill_mask.point(lambda value: 255 if value >= 16 else 0)
-            feather_radius = max(1.0, min(box_w, box_h) * 0.015)
-            feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
-            fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
         else:
-            feather_radius = max(1.0, min(box_w, box_h) * 0.015)
-            padding = ceil(feather_radius * 3)
-            fill_x1 = max(0, px1 - padding)
-            fill_y1 = max(0, py1 - padding)
-            fill_x2 = min(orig_w, px2 + padding)
-            fill_y2 = min(orig_h, py2 + padding)
-            fill_mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
-            mask_draw = ImageDraw.Draw(fill_mask)
-            mask_draw.rectangle(
-                (px1 - fill_x1, py1 - fill_y1, px2 - fill_x1, py2 - fill_y1),
-                fill=255,
+            segmented_region = detect_white_balloon_region(
+                ipad_img, (px1, py1, px2, py2)
             )
-            feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
-            fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
+            if segmented_region is not None:
+                fill_x1, fill_y1, fill_x2, fill_y2, fill_mask = segmented_region
+                if fill_mask.getbbox() is None:
+                    continue
+                feather_radius = max(1.0, min(box_w, box_h) * 0.01)
+                fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+            elif bubble_polygon is not None:
+                bubble_polygon = smooth_polygon(bubble_polygon)
+                fill_x1, fill_y1, fill_x2, fill_y2 = px1, py1, px2, py2
+                fill_mask = Image.new("L", (box_w, box_h), 0)
+                mask_draw = ImageDraw.Draw(fill_mask)
+                mask_draw.polygon(
+                    [(x - px1, y - py1) for x, y in bubble_polygon],
+                    fill=255,
+                )
+                if fill_mask.getbbox() is None:
+                    continue
+                fill_margin = max(2, round(min(box_w, box_h) * 0.05))
+                fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(fill_margin * 0.7))
+                fill_mask = fill_mask.point(lambda value: 255 if value >= 16 else 0)
+                feather_radius = max(1.0, min(box_w, box_h) * 0.015)
+                feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+                fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
+            else:
+                feather_radius = max(1.0, min(box_w, box_h) * 0.015)
+                padding = ceil(feather_radius * 3)
+                fill_x1 = max(0, px1 - padding)
+                fill_y1 = max(0, py1 - padding)
+                fill_x2 = min(orig_w, px2 + padding)
+                fill_y2 = min(orig_h, py2 + padding)
+                fill_mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
+                mask_draw = ImageDraw.Draw(fill_mask)
+                mask_draw.rectangle(
+                    (px1 - fill_x1, py1 - fill_y1, px2 - fill_x1, py2 - fill_y1),
+                    fill=255,
+                )
+                feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+                fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
         if fill_mask.getbbox() is None:
             continue
 
+        if b.get("kind") != "technique_label":
+            center_x, center_y = mask_centroid(fill_mask)
+            layout_x1 = round(fill_x1 + center_x - box_w / 2)
+            layout_y1 = round(fill_y1 + center_y - box_h / 2)
+            layout_x2 = layout_x1 + box_w
+            layout_y2 = layout_y1 + box_h
+
         layout_w = layout_x2 - layout_x1
         layout_h = layout_y2 - layout_y1
+        fit_inset_x = round(layout_w * TEXT_FIT_INSET_RATIO)
+        fit_inset_y = round(layout_h * TEXT_FIT_INSET_RATIO)
         wrapped_text, font, text_w, text_h = wrap_and_fit_text(
-            draw, translation, layout_w, layout_h, FONT_PATH
+            draw,
+            translation,
+            max(10, layout_w - fit_inset_x * 2),
+            max(10, layout_h - fit_inset_y * 2),
+            FONT_PATH,
         )
         text_x = layout_x1 - fill_x1 + (layout_w - text_w) // 2
         text_y = layout_y1 - fill_y1 + (layout_h - text_h) // 2

@@ -2,7 +2,12 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from translate_cbz import detect_white_balloon_region
+from translate_cbz import (
+    create_oval_label_mask,
+    detect_white_balloon_region,
+    mask_centroid,
+    text_font_scale,
+)
 
 
 class BalloonMaskTests(unittest.TestCase):
@@ -44,6 +49,34 @@ class BalloonMaskTests(unittest.TestCase):
         region = detect_white_balloon_region(image, (50, 50, 95, 95))
 
         self.assertIsNone(region)
+
+    def test_technique_label_mask_is_oval_with_a_white_center(self):
+        x1, y1, x2, y2, mask = create_oval_label_mask((100, 100), (30, 40, 70, 60))
+
+        self.assertEqual((x1, y1, x2, y2), (23, 35, 77, 65))
+        self.assertEqual(mask.getpixel((0, 0)), 0)
+        self.assertEqual(mask.getpixel((mask.width // 2, mask.height // 2)), 255)
+        self.assertEqual(mask.getpixel((7, 5)), 255)
+        self.assertEqual(mask.getpixel((46, 24)), 255)
+
+    def test_mask_centroid_ignores_the_shift_from_a_boxy_tail(self):
+        mask = Image.new("L", (100, 50), 0)
+        draw = ImageDraw.Draw(mask)
+        draw.rectangle((10, 10, 70, 40), fill=255)
+        draw.rectangle((70, 23, 99, 27), fill=255)
+
+        center_x, center_y = mask_centroid(mask)
+
+        self.assertLess(center_x, 55)
+        self.assertAlmostEqual(center_y, 25, delta=1)
+
+    def test_narrower_balloons_get_smaller_text_scale(self):
+        narrow_scale = text_font_scale(82, 110)
+        rounded_scale = text_font_scale(184, 206)
+        wide_scale = text_font_scale(106, 110)
+
+        self.assertLess(narrow_scale, rounded_scale)
+        self.assertLess(rounded_scale, wide_scale)
 
 
 if __name__ == "__main__":

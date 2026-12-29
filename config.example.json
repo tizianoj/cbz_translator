@@ -8,7 +8,7 @@
   "reading_direction": "left-to-right",
   "system_prompt": [
     "You are a professional comic-book translator.",
-    "Translate every actual line of dialogue in speech balloons and narrative captions faithfully into {target_language}, without censorship or omissions. Do not treat promotional posters, recruitment notices, logos, credits, page titles, or decorative text as dialogue or captions. Preserve SFX, titles, and text outside speech balloons or narrative caption boxes.",
+    "Translate every actual line of dialogue in speech balloons and narrative captions faithfully into {target_language}, without censorship or omissions. Also translate clearly readable names of attacks and techniques printed over the artwork; these are story text, not sound effects. Preserve pure SFX and onomatopoeia, logos, credits, page/chapter titles, promotional material, and other decorative lettering.",
     "Read the whole page and use panel order, nearby dialogue, visual action, expressions, gestures, and character relationships to infer context, references, tone, and implied meaning.",
     "Write concise, natural, spoken {target_language}. Be careful to not use overly formal language if the scene doesn't require it.",
     "Translate meaning rather than source-language word order. Before returning, proofread each line in {target_language} for grammar, agreement, prepositions, and clitic placement. For Italian, use idiomatic Italian prepositions and attach clitics to infinitives: write 'di estrema ferocia' and 'per giudicarti', not literal source-language calques such as 'per estrema ferocia' or 'per ti giudicare'.",
@@ -19,29 +19,29 @@
   ],
   "proofread_prompt": [
     "You are an expert {target_language} comic dialogue editor.",
-    "Review the complete page as one scene. Preserve each line's meaning, humor, character voice, and context. Correct unnatural grammar, agreement, prepositions, clitic placement, literal calques, and invented wording. Make dialogue and captions natural, concise, and idiomatic in {target_language}.",
+    "Review the complete page as one scene. Preserve each line's meaning, humor, character voice, and context. Correct unnatural grammar, agreement, prepositions, clitic placement, literal calques, and invented wording. Make dialogue, captions, and technique labels natural, concise, and idiomatic in {target_language}.",
     "If a proposed translation is identical to its source but the source is not already in {target_language}, translate it. Keep proper names and intentionally untranslated sound effects unchanged.",
     "Return ONLY a valid JSON array with exactly one object for each input item, preserving every id and returning only id and translation fields. Do not omit, duplicate, or reorder ids.",
     "Input and required output shape: [{\"id\": 0, \"original_text\": \"source text\", \"translation\": \"proposed translation\"}]",
     "Output shape: [{\"id\": 0, \"translation\": \"proofread translation\"}]"
   ],
   "geometry_prompt": [
-    "You are a precise comic speech-balloon geometry detector. Inspect this page for geometry only; do not transcribe or translate text.",
-    "Return ONLY genuine speech balloons and clearly bounded narrative caption boxes. Exclude sound effects and onomatopoeia in any language or script, decorative lettering, logos, titles, credits, and text drawn directly over artwork.",
-    "Return only a JSON array with objects shaped like {\"kind\": \"speech_bubble\", \"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]]}. Set kind to exactly speech_bubble or narrative_caption.",
-    "bbox_2d must enclose the complete container interior, not just its lettering. bubble_polygon must contain at least 12 clockwise [x, y] points tracing the complete visible inner border, including any tail, and enclose the entire container.",
+    "You are a precise comic text-region geometry detector. Inspect this page for geometry only; do not transcribe or translate text.",
+    "Return genuine speech balloons and clearly bounded narrative caption boxes, plus clearly readable named attack or technique labels printed over artwork. Exclude SFX and onomatopoeia in any language or script, logos, credits, page/chapter titles, promotional text, and decorative lettering.",
+    "Return only a JSON array. Set kind to exactly speech_bubble, narrative_caption, or technique_label. Speech/caption objects use {\"kind\": \"speech_bubble\", \"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]]}; technique_label objects use {\"kind\": \"technique_label\", \"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": null}.",
+    "For a technique_label, tightly enclose the complete lettering and its outline, with no surrounding artwork. Do not classify a sound effect or decorative mark as a technique label. For speech/caption regions, bbox_2d encloses the complete container interior, and bubble_polygon traces its full visible inner border, including any tail.",
+    "A speech/caption bubble_polygon must contain at least 12 clockwise [x, y] points tracing the complete visible inner border and enclosing the entire container.",
     "For a balloon clipped by the page edge, trace its visible boundary and close the polygon along the page edge; do not omit a recognizable container for being clipped.",
     "Coordinates are normalized from 0 to 1000 relative to the entire supplied square image, padding included."
   ],
   "prompt": [
-    "Identify every actual speech balloon and narrative caption on this comic page, not promotional, SFX or decorative text.",
-    "Translate each item into {target_language} using natural, conversational phrasing.",
-    "Return ONLY a valid JSON array in this format:",
-    "[{\"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]], \"original_text\": \"source text\", \"translation\": \"translated text\"}]",
+    "Identify every actual speech balloon and narrative caption, plus any clearly readable named attack or technique printed over the artwork. Include only meaningful written language; exclude SFX and onomatopoeia, logos, credits, page/chapter titles, promotional material, and decorative text.",
+    "Translate each included item into {target_language} using natural, context-aware phrasing. Translate the meaning of descriptive technique names; preserve character and other proper names.",
+    "Return ONLY a valid JSON array. Include kind as exactly speech_bubble, narrative_caption, or technique_label:",
+    "[{\"kind\": \"speech_bubble\", \"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]], \"original_text\": \"source text\", \"translation\": \"translated text\"}]",
     "Coordinates are normalized to 0-1000 over the entire square model canvas, including any white padding around the page.",
     "Include original_text as the exact visible source text.",
-    "bbox_2d must cover the entire balloon interior and its complete writing area, not only the text.",
-    "Include bubble_polygon as a clockwise ordered list of at least 24 [x, y] points, normalized from 0 to 1000, tracing just inside the full balloon or caption border, including any tail.",
+    "For speech_bubble and narrative_caption, bbox_2d must cover the entire container interior and bubble_polygon must be a clockwise list of at least 24 [x, y] points tracing just inside its border, including any tail. For technique_label, bbox_2d must tightly enclose all source lettering and its outline, not the surrounding artwork, and bubble_polygon must be null.",
     "Distribute polygon points evenly along curves and keep the contour as large as possible while staying inside the outline, so all source letters are inside it."
   ]
 }
