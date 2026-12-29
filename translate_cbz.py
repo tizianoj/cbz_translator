@@ -17,7 +17,17 @@ with CONFIG_PATH.open(encoding="utf-8") as config_file:
 client = OpenAI(base_url=CONFIG["engine_url"], api_key=CONFIG["api_key"])
 MODEL = CONFIG["model"]
 TARGET_LANGUAGE = CONFIG["target_language"]
-PROMPT = CONFIG["prompt"].replace("{target_language}", TARGET_LANGUAGE)
+READING_DIRECTION = CONFIG["reading_direction"]
+
+
+def load_prompt(value):
+    return "\n".join(value) if isinstance(value, list) else value
+
+
+SYSTEM_PROMPT = load_prompt(CONFIG["system_prompt"]).replace(
+    "{target_language}", TARGET_LANGUAGE
+).replace("{reading_direction}", READING_DIRECTION)
+PROMPT = load_prompt(CONFIG["prompt"]).replace("{target_language}", TARGET_LANGUAGE)
 
 PORTRAIT_WIDTH = 1640   # Single portrait page
 LANDSCAPE_WIDTH = 2360  # Double-page spread
@@ -94,13 +104,16 @@ def process_image(image_path: Path, output_path: Path):
     response = client.chat.completions.create(
         model=MODEL,
         temperature=0.1,
-        messages=[{
-            "role": "user",
-            "content": [
-                {"type": "text", "text": PROMPT},
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
-            ],
-        }],
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+                ],
+            },
+        ],
     )
 
     raw_json = response.choices[0].message.content.strip()

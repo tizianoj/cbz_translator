@@ -31,6 +31,8 @@ Edit `config.json` and set these values:
 - `api_key`: the key expected by the API server.
 - `model`: the vision-language model identifier.
 - `target_language`: the desired output language, for example `Italian` or `French`.
+- `reading_direction`: the comic reading order, either `left-to-right` or `right-to-left`.
+- `system_prompt`: the English translator instructions. `{target_language}` and `{reading_direction}` are replaced with their configured values.
 - `prompt`: the English prompt template. The program replaces `{target_language}` with the configured language.
 
 The local `config.json` is ignored by Git; `config.example.json` is the shareable template.

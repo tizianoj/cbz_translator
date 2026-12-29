@@ -3,5 +3,19 @@
   "api_key": "YOUR_API_KEY",
   "model": "qwen3-vl",
   "target_language": "Italian",
-  "prompt": "Identify every speech bubble and caption containing text on this comic page. Translate each item into {target_language} using natural, conversational phrasing. Return ONLY a valid JSON array in this format:\n[{\"bbox_2d\": [0, 0, 1000, 1000], \"translation\": \"translated text\"}]\nCoordinates normalized to the 0-1000 range."
+  "reading_direction": "left-to-right",
+  "system_prompt": [
+    "You are a professional comic-book translator.",
+    "Translate all visible dialogue and captions faithfully into {target_language}, without censorship or omissions.",
+    "Preserve the original meaning, tone, character voice, humor, and intent.",
+    "Keep translations concise and natural for speech balloons, and maintain consistency with the scene and visual context.",
+    "Panels and speech balloons are in {reading_direction} order."
+  ],
+  "prompt": [
+    "Identify every speech bubble and caption containing text on this comic page.",
+    "Translate each item into {target_language} using natural, conversational phrasing.",
+    "Return ONLY a valid JSON array in this format:",
+    "[{\"bbox_2d\": [0, 0, 1000, 1000], \"translation\": \"translated text\"}]",
+    "Coordinates normalized to the 0-1000 range."
+  ]
 }
