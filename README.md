@@ -1,6 +1,6 @@
 # CBZ Translator
 
-CBZ Translator translates comic-book pages in a `.cbz` archive with a vision-language model exposed through an OpenAI-compatible API. It detects speech bubbles and captions, requests translated text and normalized bounding boxes from the model, covers the original text, and draws the translations into the page images.
+CBZ Translator translates comic-book pages in a `.cbz` archive with a vision-language model exposed through an OpenAI-compatible API. It detects speech bubbles and captions, requests translated text, normalized bounding boxes, and balloon outlines from the model, covers the original text, and draws the translations into the page images.
 
 The program processes `.jpg`, `.jpeg`, `.png`, and `.webp` files in sorted path order. It resizes pages for the iPad 10 format: portrait pages use a width of 1640 pixels and landscape pages use 2360 pixels. Model input is resized to 1024 x 1024 pixels. Output pages are saved as JPEGs in a new CBZ archive, using the bundled comic font at `fonts/animace2_reg.otf`.
 
@@ -35,6 +35,8 @@ Edit `config.json` and set these values:
 - `system_prompt`: the English translator instructions. `{target_language}` and `{reading_direction}` are replaced with their configured values.
 - `prompt`: the English prompt template. The program replaces `{target_language}` with the configured language.
 
+Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or caption border. Pillow uses the polygon as a mask for the white fill and translated text. If the polygon is missing or invalid, the script falls back to the bounding box. The shareable `config.example.json` remains a generic template.
+
 The local `config.json` is ignored by Git; `config.example.json` is the shareable template.
 
 ## Usage
@@ -59,7 +61,7 @@ Replace the input archive in place after successful generation:
 python translate_cbz.py comic.cbz --in-place
 ```
 
-Input and output paths must differ unless `--in-place` is used. The archive is first written to a temporary file in the destination directory and renamed to the final path only after generation succeeds. If generation fails, an existing destination is left unchanged.
+Input and output paths must differ unless `--in-place` is used. Translated pages are written one by one to a temporary directory beside the destination; its path is printed so you can inspect the pages while translation runs. After all pages are translated, they are compressed into a temporary archive and renamed to the final path. The temporary directory and archive are removed afterward. If generation fails, an existing destination is left unchanged.
 
 For all command-line options, run:
 

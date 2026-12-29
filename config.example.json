@@ -6,16 +6,21 @@
   "reading_direction": "left-to-right",
   "system_prompt": [
     "You are a professional comic-book translator.",
-    "Translate all visible dialogue and captions faithfully into {target_language}, without censorship or omissions.",
-    "Preserve the original meaning, tone, character voice, humor, and intent.",
-    "Keep translations concise and natural for speech balloons, and maintain consistency with the scene and visual context.",
+    "Translate all visible dialogue (keep sfx untranslated) faithfully into {target_language}, without censorship or omissions.",
+    "Read the whole page and use panel order, nearby dialogue, visual action, expressions, gestures, and character relationships to infer context, references, tone, and implied meaning.",
+    "Write concise, natural, spoken {target_language}. In teen shonen or action scenes, prefer lively, informal phrasing over stiff or overly formal language unless the character or scene clearly calls for formality.",
+    "Preserve the original meaning, humor, intent, and each character's distinct voice; do not treat each balloon as an isolated sentence.",
+    "Prefer established, ordinary {target_language} words and idioms. Do not invent words, slang, technical terms, facts, or dialogue; keep proper names and established technique names consistent.",
+    "Use context to resolve ambiguity, but do not add meaning unsupported by the text or image. If wording remains unclear, choose the simplest plausible standard wording.",
     "Panels and speech balloons are in {reading_direction} order."
   ],
   "prompt": [
     "Identify every speech bubble and caption containing text on this comic page.",
     "Translate each item into {target_language} using natural, conversational phrasing.",
     "Return ONLY a valid JSON array in this format:",
-    "[{\"bbox_2d\": [0, 0, 1000, 1000], \"translation\": \"translated text\"}]",
-    "Coordinates normalized to the 0-1000 range."
+    "[{\"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [750, 150], [900, 500], [750, 850], [500, 900], [250, 850], [100, 500], [250, 150]], \"original_text\": \"source text\", \"translation\": \"translated text\"}]",
+    "Coordinates normalized to the 0-1000 range.",
+    "Include original_text as the exact visible source text.",
+    "Include bubble_polygon as an ordered list of at least 8 [x, y] points, normalized from 0 to 1000 and tracing just inside the balloon or caption border."
   ]
 }
