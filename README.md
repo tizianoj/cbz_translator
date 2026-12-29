@@ -35,7 +35,7 @@ Edit `config.json` and set these values:
 - `system_prompt`: the English translator instructions. `{target_language}` and `{reading_direction}` are replaced with their configured values.
 - `prompt`: the English prompt template. The program replaces `{target_language}` with the configured language.
 
-Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or caption border. Pillow uses the polygon as a mask for the white fill and translated text. If the polygon is missing or invalid, the script falls back to the bounding box. The shareable `config.example.json` remains a generic template.
+Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or caption border. Python expands and softens the polygon for the white fill to help cover original lettering; translated text is laid out in the bounding box rather than clipped to the polygon. If the polygon is missing or invalid, the script uses a softly feathered bounding-box fill. The shareable `config.example.json` remains a generic template.
 
 The local `config.json` is ignored by Git; `config.example.json` is the shareable template.
 

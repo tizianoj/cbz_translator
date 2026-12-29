@@ -7,9 +7,10 @@ import shutil
 import tempfile
 import time
 import zipfile
+from math import ceil
 from pathlib import Path
 from openai import OpenAI
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
 with CONFIG_PATH.open(encoding="utf-8") as config_file:
@@ -171,35 +172,48 @@ def process_image(image_path: Path, output_path: Path):
             continue
 
         bubble_polygon = scale_polygon(b.get("bubble_polygon"), orig_w, orig_h)
-        bubble_mask = Image.new("L", (box_w, box_h), 0)
-        mask_draw = ImageDraw.Draw(bubble_mask)
+        fill_margin = max(2, round(min(box_w, box_h) * 0.05))
+        feather_radius = max(1.0, min(box_w, box_h) * 0.01)
+        padding = fill_margin + ceil(feather_radius * 3)
+        fill_x1 = max(0, px1 - padding)
+        fill_y1 = max(0, py1 - padding)
+        fill_x2 = min(orig_w, px2 + padding)
+        fill_y2 = min(orig_h, py2 + padding)
+        fill_mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
+        mask_draw = ImageDraw.Draw(fill_mask)
         if bubble_polygon is None:
-            mask_draw.rectangle((0, 0, box_w - 1, box_h - 1), fill=255)
-        else:
-            mask_draw.polygon(
-                [(x - px1, y - py1) for x, y in bubble_polygon],
+            mask_draw.rectangle(
+                (px1 - fill_x1, py1 - fill_y1, px2 - fill_x1, py2 - fill_y1),
                 fill=255,
             )
-        if bubble_mask.getbbox() is None:
+        else:
+            mask_draw.polygon(
+                [(x - fill_x1, y - fill_y1) for x, y in bubble_polygon],
+                fill=255,
+            )
+        if fill_mask.getbbox() is None:
             continue
+        fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(fill_margin * 0.7))
+        fill_mask = fill_mask.point(lambda value: 255 if value >= 16 else 0)
+        feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+        fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
 
         # Fit and center the translated text inside the box
         wrapped_text, font, text_w, text_h = wrap_and_fit_text(draw, translation, box_w, box_h, FONT_PATH)
-        text_x = px1 + (box_w - text_w) // 2
-        text_y = py1 + (box_h - text_h) // 2
-        text_layer = Image.new("RGB", (box_w, box_h), "white")
-        text_draw = ImageDraw.Draw(text_layer)
-        text_draw.multiline_text(
-            (text_x - px1, text_y - py1),
+        text_x = px1 - fill_x1 + (box_w - text_w) // 2
+        text_y = py1 - fill_y1 + (box_h - text_h) // 2
+        bubble_region = ipad_img.crop((fill_x1, fill_y1, fill_x2, fill_y2))
+        bubble_region.paste("white", mask=fill_mask)
+        region_draw = ImageDraw.Draw(bubble_region)
+        region_draw.multiline_text(
+            (text_x, text_y),
             wrapped_text,
             fill="black",
             font=font,
             align="center",
             spacing=4,
         )
-        bubble_region = ipad_img.crop((px1, py1, px2, py2))
-        bubble_region.paste(text_layer, (0, 0), bubble_mask)
-        ipad_img.paste(bubble_region, (px1, py1))
+        ipad_img.paste(bubble_region, (fill_x1, fill_y1))
 
     ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
 
