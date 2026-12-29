@@ -9,7 +9,7 @@ import time
 import zipfile
 from math import ceil, isfinite
 from pathlib import Path
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 import pyphen
 
@@ -17,7 +17,31 @@ CONFIG_PATH = Path(__file__).parent / "config.json"
 with CONFIG_PATH.open(encoding="utf-8") as config_file:
     CONFIG = json.load(config_file)
 
-client = OpenAI(base_url=CONFIG["engine_url"], api_key=CONFIG["api_key"])
+REQUEST_TIMEOUT_SECONDS = CONFIG.get("request_timeout_seconds", 300)
+REQUEST_TIMEOUT_INCREMENT_SECONDS = CONFIG.get(
+    "request_timeout_increment_seconds",
+    300,
+)
+MAX_TIMEOUT_RETRIES = CONFIG.get("max_timeout_retries", 3)
+for setting_name, timeout_value in (
+    ("request_timeout_seconds", REQUEST_TIMEOUT_SECONDS),
+    ("request_timeout_increment_seconds", REQUEST_TIMEOUT_INCREMENT_SECONDS),
+):
+    if (
+        not isinstance(timeout_value, (int, float))
+        or isinstance(timeout_value, bool)
+        or not isfinite(timeout_value)
+        or timeout_value <= 0
+    ):
+        raise ValueError(f"config.json {setting_name} must be a positive number")
+if type(MAX_TIMEOUT_RETRIES) is not int or MAX_TIMEOUT_RETRIES < 0:
+    raise ValueError("config.json max_timeout_retries must be a non-negative integer")
+
+client = OpenAI(
+    base_url=CONFIG["engine_url"],
+    api_key=CONFIG["api_key"],
+    max_retries=0,
+)
 MODEL = CONFIG["model"]
 TARGET_LANGUAGE = CONFIG["target_language"]
 READING_DIRECTION = CONFIG["reading_direction"]
@@ -30,14 +54,47 @@ if (
     raise ValueError("config.json temperature must be a number between 0 and 2")
 
 REASONING_EFFORTS = {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
-REASONING_EFFORT = CONFIG.get("reasoning_effort", "default")
-if not isinstance(REASONING_EFFORT, str) or REASONING_EFFORT not in REASONING_EFFORTS:
-    raise ValueError(f"config.json reasoning_effort must be one of {sorted(REASONING_EFFORTS)}")
-REASONING_REQUEST_OPTIONS = (
-    {"extra_body": {"reasoning_effort": REASONING_EFFORT}}
-    if REASONING_EFFORT != "default"
-    else {}
+
+
+def reasoning_request_options(config_key: str) -> dict[str, dict[str, str]]:
+    effort = CONFIG.get(config_key, "default")
+    if not isinstance(effort, str) or effort not in REASONING_EFFORTS:
+        raise ValueError(
+            f"config.json {config_key} must be one of {sorted(REASONING_EFFORTS)}"
+        )
+    return {"extra_body": {"reasoning_effort": effort}} if effort != "default" else {}
+
+
+TRANSLATION_REASONING_OPTIONS = reasoning_request_options(
+    "translation_reasoning_effort"
 )
+GEOMETRY_REASONING_OPTIONS = reasoning_request_options("geometry_reasoning_effort")
+
+
+def chat_completion_with_timeout(operation: str, **request_options):
+    for retry_number in range(MAX_TIMEOUT_RETRIES + 1):
+        timeout = (
+            REQUEST_TIMEOUT_SECONDS
+            + REQUEST_TIMEOUT_INCREMENT_SECONDS * retry_number
+        )
+        try:
+            return client.chat.completions.create(
+                **request_options,
+                timeout=timeout,
+            )
+        except APITimeoutError as error:
+            if retry_number == MAX_TIMEOUT_RETRIES:
+                raise TimeoutError(
+                    f"{operation} timed out after {retry_number + 1} attempt(s); "
+                    f"last timeout was {timeout:g} seconds."
+                ) from error
+            next_timeout = timeout + REQUEST_TIMEOUT_INCREMENT_SECONDS
+            print(
+                f"{operation} timed out after {timeout:g} seconds; "
+                f"retrying with {next_timeout:g} seconds "
+                f"({retry_number + 1}/{MAX_TIMEOUT_RETRIES} retries)."
+            )
+
 
 HYPHENATION_LOCALES = {
     "it": "it_IT",
@@ -549,7 +606,8 @@ def detect_balloon_geometry(b64_img: str) -> list[dict[str, object]]:
     if GEOMETRY_PROMPT is None:
         raise RuntimeError("Balloon geometry detection requires geometry_prompt in config.json")
 
-    response = client.chat.completions.create(
+    response = chat_completion_with_timeout(
+        "Geometry detection",
         model=MODEL,
         temperature=0,
         messages=[
@@ -564,7 +622,7 @@ def detect_balloon_geometry(b64_img: str) -> list[dict[str, object]]:
                 ],
             },
         ],
-        **REASONING_REQUEST_OPTIONS,
+        **GEOMETRY_REASONING_OPTIONS,
     )
     raw_response = response.choices[0].message.content
     if not isinstance(raw_response, str) or not raw_response.strip():
@@ -599,7 +657,8 @@ def proofread_translations(balloons: list[dict[str, object]]) -> None:
     if not entries:
         return
 
-    response = client.chat.completions.create(
+    response = chat_completion_with_timeout(
+        "Proofreading",
         model=MODEL,
         temperature=TEMPERATURE,
         messages=[
@@ -609,7 +668,7 @@ def proofread_translations(balloons: list[dict[str, object]]) -> None:
                 "content": json.dumps(entries, ensure_ascii=False),
             },
         ],
-        **REASONING_REQUEST_OPTIONS,
+        **TRANSLATION_REASONING_OPTIONS,
     )
     raw_response = response.choices[0].message.content
     if not isinstance(raw_response, str) or not raw_response.strip():
@@ -653,7 +712,15 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     # 2. Create a reduced square copy for Qwen3-VL
     b64_img, content_box = encode_for_vlm(ipad_img)
 
-    response = client.chat.completions.create(
+    geometry_regions = None
+    if GEOMETRY_PROMPT is not None:
+        geometry_regions = detect_balloon_geometry(b64_img)
+        if not geometry_regions:
+            ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
+            return
+
+    response = chat_completion_with_timeout(
+        "Translation",
         model=MODEL,
         temperature=TEMPERATURE,
         messages=[
@@ -666,7 +733,7 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
                 ],
             },
         ],
-        **REASONING_REQUEST_OPTIONS,
+        **TRANSLATION_REASONING_OPTIONS,
     )
 
     raw_json = response.choices[0].message.content
@@ -683,8 +750,7 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     if not isinstance(balloons, list) or not all(isinstance(item, dict) for item in balloons):
         ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
         return
-    if GEOMETRY_PROMPT is not None and balloons:
-        geometry_regions = detect_balloon_geometry(b64_img)
+    if geometry_regions is not None and balloons:
         balloons, skipped = match_balloon_geometry(balloons, geometry_regions)
         if skipped:
             print(

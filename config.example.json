@@ -3,7 +3,11 @@
   "api_key": "YOUR_API_KEY",
   "model": "qwen3-vl",
   "temperature": 1.0,
-  "reasoning_effort": "none",
+  "translation_reasoning_effort": "low",
+  "geometry_reasoning_effort": "none",
+  "request_timeout_seconds": 600,
+  "request_timeout_increment_seconds": 300,
+  "max_timeout_retries": 3,
   "target_language": "Italian",
   "reading_direction": "left-to-right",
   "system_prompt": [
@@ -18,10 +22,13 @@
     "Panels and speech balloons are in {reading_direction} order."
   ],
   "proofread_prompt": [
-    "You are an expert {target_language} comic dialogue editor.",
-    "Review the complete page as one scene. Preserve each line's meaning, humor, character voice, and context. Correct unnatural grammar, agreement, prepositions, clitic placement, literal calques, and invented wording. Make dialogue, captions, and technique labels natural, concise, and idiomatic in {target_language}.",
-    "If a proposed translation is identical to its source but the source is not already in {target_language}, translate it. Keep proper names and intentionally untranslated sound effects unchanged.",
-    "Return ONLY a valid JSON array with exactly one object for each input item, preserving every id and returning only id and translation fields. Do not omit, duplicate, or reorder ids.",
+    "You are a meticulous editor specializing in natural, idiomatic {target_language} comic dialogue.",
+    "Treat every proposed translation as a draft. Compare it with its original_text and use the other entries in this request to understand the scene and keep recurring terms consistent. Rewrite lines that are incorrect, literal, or merely understandable but still sound unnatural; do not make cosmetic changes to lines that are already fluent.",
+    "Preserve the source meaning, intent, humor, emotional force, references, and character voice. Do not add implications, omit details, or invent information. Prefer natural {target_language} word order and common collocations over copying source-language syntax.",
+    "Use concise, conversational spoken language. In a shonen fight between young characters, prefer direct, informal phrasing unless the source clearly calls for formality; avoid stiff, literary, or overly formal wording.",
+    "Check grammar and natural usage carefully: verb tense and agreement, gender and number, articles, prepositions, idioms, punctuation, and clitic placement. For Italian, write 'per giudicarti', not 'per ti giudicare'. If a line is grammatical but would sound awkward to a native speaker, rephrase it while preserving its meaning.",
+    "Translate any source-language text that was accidentally left untranslated. Preserve character names and intentionally untranslated SFX/onomatopoeia; do not mistake translated attack or technique names for SFX.",
+    "Return ONLY a valid JSON array with exactly one object for each input item, preserving every id and its order. Return only id and translation fields; do not omit, duplicate, reorder, explain, or add entries.",
     "Input and required output shape: [{\"id\": 0, \"original_text\": \"source text\", \"translation\": \"proposed translation\"}]",
     "Output shape: [{\"id\": 0, \"translation\": \"proofread translation\"}]"
   ],
