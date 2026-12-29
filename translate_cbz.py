@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import time
 import zipfile
-from math import ceil
+from math import ceil, isfinite
 from pathlib import Path
 from openai import OpenAI
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -57,6 +57,15 @@ SYSTEM_PROMPT = load_prompt(CONFIG["system_prompt"]).replace(
     "{target_language}", TARGET_LANGUAGE
 ).replace("{reading_direction}", READING_DIRECTION)
 PROMPT = load_prompt(CONFIG["prompt"]).replace("{target_language}", TARGET_LANGUAGE)
+GEOMETRY_PROMPT = (
+    load_prompt(CONFIG["geometry_prompt"])
+    if "geometry_prompt" in CONFIG
+    else None
+)
+if GEOMETRY_PROMPT is not None and (
+    not isinstance(GEOMETRY_PROMPT, str) or not GEOMETRY_PROMPT.strip()
+):
+    raise ValueError("config.json geometry_prompt must be a non-empty string or list")
 PROOFREAD_PROMPT = (
     load_prompt(CONFIG["proofread_prompt"]).replace("{target_language}", TARGET_LANGUAGE)
     if "proofread_prompt" in CONFIG
@@ -288,7 +297,7 @@ def detect_white_balloon_region(
 ) -> tuple[int, int, int, int, Image.Image] | None:
     x1, y1, x2, y2 = text_box
     box_width, box_height = x2 - x1, y2 - y1
-    padding = max(24, round(min(box_width, box_height) * 0.55))
+    padding = max(24, ceil(min(box_width, box_height) * 0.55))
     crop_x1, crop_y1 = max(0, x1 - padding), max(0, y1 - padding)
     crop_x2, crop_y2 = min(image.width, x2 + padding), min(image.height, y2 + padding)
     grayscale = image.crop((crop_x1, crop_y1, crop_x2, crop_y2)).convert("L")
@@ -313,12 +322,18 @@ def detect_white_balloon_region(
     ImageDraw.floodfill(component, seed, 128)
     component_mask = component.point(lambda value: 255 if value == 128 else 0)
     component_bounds = component_mask.getbbox()
+    touches_unbounded_crop_edge = (
+        component_bounds is not None
+        and (
+            (component_bounds[0] == 0 and crop_x1 > 0)
+            or (component_bounds[1] == 0 and crop_y1 > 0)
+            or (component_bounds[2] >= grayscale.width and crop_x2 < image.width)
+            or (component_bounds[3] >= grayscale.height and crop_y2 < image.height)
+        )
+    )
     if (
         component_bounds is None
-        or component_bounds[0] == 0
-        or component_bounds[1] == 0
-        or component_bounds[2] >= grayscale.width
-        or component_bounds[3] >= grayscale.height
+        or touches_unbounded_crop_edge
     ):
         return None
 
@@ -359,6 +374,143 @@ def parse_json_response(raw_response: str):
     if raw_json.startswith("```"):
         raw_json = raw_json.split("\n", 1)[1].rsplit("```", 1)[0].strip()
     return json.loads(raw_json)
+
+
+def is_valid_normalized_bbox(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) == 4
+        and all(
+            type(coordinate) in (int, float)
+            and isfinite(coordinate)
+            and 0 <= coordinate <= 1000
+            for coordinate in value
+        )
+        and value[0] < value[2]
+        and value[1] < value[3]
+    )
+
+
+def is_valid_normalized_polygon(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and len(value) >= 3
+        and all(
+            isinstance(point, list)
+            and len(point) == 2
+            and all(
+                type(coordinate) in (int, float)
+                and isfinite(coordinate)
+                and 0 <= coordinate <= 1000
+                for coordinate in point
+            )
+            for point in value
+        )
+    )
+
+
+def match_balloon_geometry(
+    translations: list[dict[str, object]],
+    regions: list[dict[str, object]],
+) -> tuple[list[dict[str, object]], int]:
+    valid_regions = [
+        region
+        for region in regions
+        if (
+            region.get("kind") == "speech_bubble"
+            or region.get("kind") == "narrative_caption"
+        )
+        and is_valid_normalized_bbox(region.get("bbox_2d"))
+        and is_valid_normalized_polygon(region.get("bubble_polygon"))
+    ]
+    matches = []
+    for translation_index, translation in enumerate(translations):
+        text_box = translation.get("bbox_2d")
+        if not is_valid_normalized_bbox(text_box):
+            continue
+        tx1, ty1, tx2, ty2 = text_box
+        text_area = (tx2 - tx1) * (ty2 - ty1)
+        for region_index, region in enumerate(valid_regions):
+            rx1, ry1, rx2, ry2 = region["bbox_2d"]
+            intersection_width = max(0, min(tx2, rx2) - max(tx1, rx1))
+            intersection_height = max(0, min(ty2, ry2) - max(ty1, ry1))
+            intersection = intersection_width * intersection_height
+            if not intersection:
+                continue
+            region_area = (rx2 - rx1) * (ry2 - ry1)
+            text_coverage = intersection / text_area
+            intersection_over_union = intersection / (
+                text_area + region_area - intersection
+            )
+            if text_coverage >= 0.5 and intersection_over_union >= 0.08:
+                matches.append(
+                    (
+                        intersection_over_union,
+                        text_coverage,
+                        translation_index,
+                        region_index,
+                    )
+                )
+
+    assigned_translations = set()
+    assigned_regions = set()
+    assignments = {}
+    for _, _, translation_index, region_index in sorted(matches, reverse=True):
+        if (
+            translation_index in assigned_translations
+            or region_index in assigned_regions
+        ):
+            continue
+        assigned_translations.add(translation_index)
+        assigned_regions.add(region_index)
+        assignments[translation_index] = valid_regions[region_index]
+
+    matched_translations = []
+    for index, translation in enumerate(translations):
+        region = assignments.get(index)
+        if region is None:
+            continue
+        matched = dict(translation)
+        matched["bbox_2d"] = list(region["bbox_2d"])
+        matched["bubble_polygon"] = [list(point) for point in region["bubble_polygon"]]
+        matched_translations.append(matched)
+
+    return matched_translations, len(translations) - len(matched_translations)
+
+
+def detect_balloon_geometry(b64_img: str) -> list[dict[str, object]]:
+    if GEOMETRY_PROMPT is None:
+        raise RuntimeError("Balloon geometry detection requires geometry_prompt in config.json")
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        temperature=0,
+        messages=[
+            {"role": "system", "content": GEOMETRY_PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                    },
+                ],
+            },
+        ],
+        **REASONING_REQUEST_OPTIONS,
+    )
+    raw_response = response.choices[0].message.content
+    if not isinstance(raw_response, str) or not raw_response.strip():
+        raise ValueError("Geometry model returned an empty response")
+    try:
+        regions = parse_json_response(raw_response)
+    except json.JSONDecodeError as error:
+        raise ValueError("Geometry model returned invalid JSON") from error
+    if not isinstance(regions, list) or not all(
+        isinstance(region, dict) for region in regions
+    ):
+        raise ValueError("Geometry model response must be an array of objects")
+    return regions
 
 
 def proofread_translations(balloons: list[dict[str, object]]) -> None:
@@ -464,9 +616,17 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     if not isinstance(balloons, list) or not all(isinstance(item, dict) for item in balloons):
         ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
         return
+    if GEOMETRY_PROMPT is not None and balloons:
+        geometry_regions = detect_balloon_geometry(b64_img)
+        balloons, skipped = match_balloon_geometry(balloons, geometry_regions)
+        if skipped:
+            print(
+                f"Geometry check: skipped {skipped} candidate region(s) "
+                "without a matching balloon or caption."
+            )
     for balloon in balloons:
         remap_balloon_coordinates(balloon, content_box)
-    if proofread:
+    if proofread and balloons:
         print("Proofreading page translations...")
         proofread_translations(balloons)
 
@@ -493,12 +653,22 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
         if box_w < 15 or box_h < 15:
             continue
 
+        layout_x1, layout_y1, layout_x2, layout_y2 = px1, py1, px2, py2
         bubble_polygon = scale_polygon(b.get("bubble_polygon"), orig_w, orig_h)
         segmented_region = detect_white_balloon_region(
             ipad_img, (px1, py1, px2, py2)
         )
         if segmented_region is not None:
             fill_x1, fill_y1, fill_x2, fill_y2, fill_mask = segmented_region
+            mask_bounds = fill_mask.getbbox()
+            if mask_bounds is None:
+                continue
+            mask_center_x = fill_x1 + (mask_bounds[0] + mask_bounds[2]) / 2
+            mask_center_y = fill_y1 + (mask_bounds[1] + mask_bounds[3]) / 2
+            layout_x1 = round(mask_center_x - box_w / 2)
+            layout_y1 = round(mask_center_y - box_h / 2)
+            layout_x2 = layout_x1 + box_w
+            layout_y2 = layout_y1 + box_h
             feather_radius = max(1.0, min(box_w, box_h) * 0.01)
             fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
         elif bubble_polygon is not None:
@@ -536,10 +706,13 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
         if fill_mask.getbbox() is None:
             continue
 
-        # Fit and center the translated text inside the box
-        wrapped_text, font, text_w, text_h = wrap_and_fit_text(draw, translation, box_w, box_h, FONT_PATH)
-        text_x = px1 - fill_x1 + (box_w - text_w) // 2
-        text_y = py1 - fill_y1 + (box_h - text_h) // 2
+        layout_w = layout_x2 - layout_x1
+        layout_h = layout_y2 - layout_y1
+        wrapped_text, font, text_w, text_h = wrap_and_fit_text(
+            draw, translation, layout_w, layout_h, FONT_PATH
+        )
+        text_x = layout_x1 - fill_x1 + (layout_w - text_w) // 2
+        text_y = layout_y1 - fill_y1 + (layout_h - text_h) // 2
         bubble_region = ipad_img.crop((fill_x1, fill_y1, fill_x2, fill_y2))
         bubble_region.paste("white", mask=fill_mask)
         region_draw = ImageDraw.Draw(bubble_region)

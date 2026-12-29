@@ -1,6 +1,6 @@
 # CBZ Translator
 
-CBZ Translator translates comic-book pages in a `.cbz` archive with a vision-language model exposed through an OpenAI-compatible API. It detects speech bubbles and captions, requests translated text, normalized bounding boxes, and balloon outlines from the model, covers the original text, and draws the translations into the page images.
+CBZ Translator translates comic-book pages in a `.cbz` archive with a vision-language model exposed through an OpenAI-compatible API. It detects speech bubbles and captions, covers the original text, and draws the translations into the page images.
 
 The program processes `.jpg`, `.jpeg`, `.png`, and `.webp` files in sorted path order. It resizes pages for the iPad 10 format: portrait pages use a width of 1640 pixels and landscape pages use 2360 pixels. Model input is resized to 1024 x 1024 pixels. Output pages are saved as JPEGs in a new CBZ archive, using the bundled comic font at `fonts/animace2_reg.otf`.
 
@@ -36,11 +36,12 @@ Edit `config.json` and set these values:
 - `reading_direction`: the comic reading order, either `left-to-right` or `right-to-left`.
 - `system_prompt`: the English translator instructions. `{target_language}` and `{reading_direction}` are replaced with their configured values.
 - `prompt`: the English prompt template. The program replaces `{target_language}` with the configured language.
+- `geometry_prompt`: optional geometry-only instructions for a second model pass. Keep this in the local `config.json`; it is intentionally omitted from the shareable template.
 - `proofread_prompt`: optional proofreading instructions used by `--proofread`.
 
 The llama.cpp server must support the `reasoning_effort` chat-completion option for this setting to take effect; the model's chat template also needs to honor the selected effort.
 
-Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. The page is letterboxed onto the square model canvas without stretching, and returned coordinates are mapped back to the page. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or narrative caption border. For clearly enclosed light balloon interiors, Python also detects the connected bright region and fills its enclosed lettering; if that segmentation is uncertain, it falls back to the smoothed model polygon, then to a softly feathered bounding box. Translated text is laid out in the bounding box rather than clipped to the mask. Italian text is wrapped using syllabic hyphenation when a word cannot fit on a line. The shareable `config.example.json` remains a generic template.
+Keep translation and geometry guidance in the local `config.json`; the Python script uses those prompts without appending translation instructions. The page is letterboxed onto the square model canvas without stretching, and returned coordinates are mapped back to the page. Ask the translation prompt to return `original_text` alongside each translation, so unchanged text can be left untouched. When `geometry_prompt` is configured, a separate deterministic pass identifies complete balloon/caption boundaries and excludes SFX and decorative lettering. A translation is overlaid only when its text box matches a valid geometry region; unmatched text is left untouched. Pillow segments bright balloon interiors enclosed by dark outlines, including balloons closed by the page edge. This mask follows the actual contour and recenters text on the visible interior; the model box still controls text size. If the boundary cannot be safely segmented, the geometry polygon is used; there is no rectangular mask fallback in this mode. This adds one model request to pages with detected text. Without `geometry_prompt`, the legacy single-pass geometry and segmentation behavior remains enabled. Italian text is wrapped using syllabic hyphenation when a word cannot fit on a line. The shareable `config.example.json` remains a generic template.
 
 The local `config.json` is ignored by Git; `config.example.json` is the shareable template.
 

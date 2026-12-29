@@ -25,8 +25,16 @@
     "Input and required output shape: [{\"id\": 0, \"original_text\": \"source text\", \"translation\": \"proposed translation\"}]",
     "Output shape: [{\"id\": 0, \"translation\": \"proofread translation\"}]"
   ],
+  "geometry_prompt": [
+    "You are a precise comic speech-balloon geometry detector. Inspect this page for geometry only; do not transcribe or translate text.",
+    "Return ONLY genuine speech balloons and clearly bounded narrative caption boxes. Exclude sound effects and onomatopoeia in any language or script, decorative lettering, logos, titles, credits, and text drawn directly over artwork.",
+    "Return only a JSON array with objects shaped like {\"kind\": \"speech_bubble\", \"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]]}. Set kind to exactly speech_bubble or narrative_caption.",
+    "bbox_2d must enclose the complete container interior, not just its lettering. bubble_polygon must contain at least 12 clockwise [x, y] points tracing the complete visible inner border, including any tail, and enclose the entire container.",
+    "For a balloon clipped by the page edge, trace its visible boundary and close the polygon along the page edge; do not omit a recognizable container for being clipped.",
+    "Coordinates are normalized from 0 to 1000 relative to the entire supplied square image, padding included."
+  ],
   "prompt": [
-    "Identify every actual speech balloon and narrative caption on this comic page, not promotional or decorative text.",
+    "Identify every actual speech balloon and narrative caption on this comic page, not promotional, SFX or decorative text.",
     "Translate each item into {target_language} using natural, conversational phrasing.",
     "Return ONLY a valid JSON array in this format:",
     "[{\"bbox_2d\": [0, 0, 1000, 1000], \"bubble_polygon\": [[500, 100], [604, 114], [700, 154], [783, 217], [846, 300], [886, 396], [900, 500], [886, 604], [846, 700], [783, 783], [700, 846], [604, 886], [500, 900], [396, 886], [300, 846], [217, 783], [154, 700], [114, 604], [100, 500], [114, 396], [154, 300], [217, 217], [300, 154], [396, 114]], \"original_text\": \"source text\", \"translation\": \"translated text\"}]",
