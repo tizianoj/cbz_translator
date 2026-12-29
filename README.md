@@ -30,12 +30,17 @@ Edit `config.json` and set these values:
 - `engine_url`: the API base URL, including the endpoint prefix such as `/v1`.
 - `api_key`: the key expected by the API server.
 - `model`: the vision-language model identifier.
+- `temperature`: sampling temperature from `0` to `2`, applied to translation and proofreading; defaults to `0.1` if omitted.
+- `reasoning_effort`: llama.cpp reasoning control; use `none` to disable, `low` to limit, or `default` to defer to the model template.
 - `target_language`: the desired output language, for example `Italian` or `French`.
 - `reading_direction`: the comic reading order, either `left-to-right` or `right-to-left`.
 - `system_prompt`: the English translator instructions. `{target_language}` and `{reading_direction}` are replaced with their configured values.
 - `prompt`: the English prompt template. The program replaces `{target_language}` with the configured language.
+- `proofread_prompt`: optional proofreading instructions used by `--proofread`.
 
-Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or caption border. Python expands and softens the polygon for the white fill to help cover original lettering; translated text is laid out in the bounding box rather than clipped to the polygon. If the polygon is missing or invalid, the script uses a softly feathered bounding-box fill. The shareable `config.example.json` remains a generic template.
+The llama.cpp server must support the `reasoning_effort` chat-completion option for this setting to take effect; the model's chat template also needs to honor the selected effort.
+
+Keep translation guidance and the response schema in the local `config.json` prompts; the Python script uses those prompts without appending translation instructions. Ask the model to return `original_text` alongside each bounding box and translation, so unchanged text can be left untouched, and a normalized `bubble_polygon` tracing just inside each balloon or caption border. Python softens and expands the polygon only within its bounding box, preventing white fill from spilling into adjacent artwork; translated text is laid out in the bounding box rather than clipped to the polygon. Italian text is wrapped using syllabic hyphenation when a word cannot fit on a line. If the polygon is missing or invalid, the script uses a softly feathered bounding-box fill. The shareable `config.example.json` remains a generic template.
 
 The local `config.json` is ignored by Git; `config.example.json` is the shareable template.
 
@@ -61,7 +66,21 @@ Replace the input archive in place after successful generation:
 python translate_cbz.py comic.cbz --in-place
 ```
 
-Input and output paths must differ unless `--in-place` is used. Translated pages are written one by one to a temporary directory beside the destination; its path is printed so you can inspect the pages while translation runs. After all pages are translated, they are compressed into a temporary archive and renamed to the final path. The temporary directory and archive are removed afterward. If generation fails, an existing destination is left unchanged.
+Keep the translated page directory after the run for inspection:
+
+```bash
+python translate_cbz.py comic.cbz --keep-temp
+```
+
+Run an additional proofreading pass on each page:
+
+```bash
+python translate_cbz.py comic.cbz --proofread
+```
+
+The optional pass uses `proofread_prompt` from the local `config.json` and makes one extra model request per page with detected text. It is disabled by default; page timing includes proofreading when enabled.
+
+Input and output paths must differ unless `--in-place` is used. Translated pages are written one by one to a temporary directory beside the destination; its path is printed so you can inspect the pages while translation runs. After all pages are translated, they are compressed into a temporary archive and renamed to the final path. The temporary directory and archive are removed afterward unless `--keep-temp` is specified; with that option the directory is retained even if translation fails. If generation fails, an existing destination is left unchanged.
 
 For all command-line options, run:
 

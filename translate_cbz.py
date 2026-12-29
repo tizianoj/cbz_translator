@@ -11,6 +11,7 @@ from math import ceil
 from pathlib import Path
 from openai import OpenAI
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+import pyphen
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
 with CONFIG_PATH.open(encoding="utf-8") as config_file:
@@ -20,6 +21,32 @@ client = OpenAI(base_url=CONFIG["engine_url"], api_key=CONFIG["api_key"])
 MODEL = CONFIG["model"]
 TARGET_LANGUAGE = CONFIG["target_language"]
 READING_DIRECTION = CONFIG["reading_direction"]
+TEMPERATURE = CONFIG.get("temperature", 0.1)
+if (
+    not isinstance(TEMPERATURE, (int, float))
+    or isinstance(TEMPERATURE, bool)
+    or not 0 <= TEMPERATURE <= 2
+):
+    raise ValueError("config.json temperature must be a number between 0 and 2")
+
+REASONING_EFFORTS = {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+REASONING_EFFORT = CONFIG.get("reasoning_effort", "default")
+if not isinstance(REASONING_EFFORT, str) or REASONING_EFFORT not in REASONING_EFFORTS:
+    raise ValueError(f"config.json reasoning_effort must be one of {sorted(REASONING_EFFORTS)}")
+REASONING_REQUEST_OPTIONS = (
+    {"extra_body": {"reasoning_effort": REASONING_EFFORT}}
+    if REASONING_EFFORT != "default"
+    else {}
+)
+
+HYPHENATION_LOCALES = {
+    "it": "it_IT",
+    "it_it": "it_IT",
+    "italian": "it_IT",
+    "italiano": "it_IT",
+}
+hyphenation_locale = HYPHENATION_LOCALES.get(TARGET_LANGUAGE.strip().casefold().replace("-", "_"))
+HYPHENATOR = pyphen.Pyphen(lang=hyphenation_locale) if hyphenation_locale else None
 
 
 def load_prompt(value):
@@ -30,6 +57,11 @@ SYSTEM_PROMPT = load_prompt(CONFIG["system_prompt"]).replace(
     "{target_language}", TARGET_LANGUAGE
 ).replace("{reading_direction}", READING_DIRECTION)
 PROMPT = load_prompt(CONFIG["prompt"]).replace("{target_language}", TARGET_LANGUAGE)
+PROOFREAD_PROMPT = (
+    load_prompt(CONFIG["proofread_prompt"]).replace("{target_language}", TARGET_LANGUAGE)
+    if "proofread_prompt" in CONFIG
+    else None
+)
 
 PORTRAIT_WIDTH = 1640   # Single portrait page
 LANDSCAPE_WIDTH = 2360  # Double-page spread
@@ -61,27 +93,64 @@ def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: i
     max_w = max(10, box_w - padding * 2)
     max_h = max(10, box_h - padding * 2)
 
-    for font_size in range(44, 11, -2):
-        font = ImageFont.truetype(font_path, size=font_size)
-        words = text.split()
-        lines = []
-        current_line = []
+    def text_width(value: str, font: ImageFont.FreeTypeFont) -> int:
+        bbox = draw.textbbox((0, 0), value, font=font)
+        return bbox[2] - bbox[0]
 
-        for word in words:
-            test_line = " ".join(current_line + [word])
-            bbox = draw.textbbox((0, 0), test_line, font=font)
-            if (bbox[2] - bbox[0]) <= max_w:
-                current_line.append(word)
+    def split_long_word(word: str, font: ImageFont.FreeTypeFont) -> list[str]:
+        if HYPHENATOR is None:
+            return [word]
+
+        syllables = HYPHENATOR.inserted(word).split("-")
+        if len(syllables) == 1:
+            return [word]
+
+        chunks = []
+        current = ""
+        for index, syllable in enumerate(syllables):
+            candidate = current + syllable
+            if index < len(syllables) - 1:
+                candidate += "-"
+            if text_width(candidate, font) <= max_w:
+                current += syllable
+            elif current:
+                chunks.append(f"{current}-")
+                current = syllable
+                if text_width(current + ("-" if index < len(syllables) - 1 else ""), font) > max_w:
+                    return [word]
             else:
-                if current_line:
-                    lines.append(" ".join(current_line))
-                    current_line = [word]
-                else:
-                    lines.append(word)
-        if current_line:
-            lines.append(" ".join(current_line))
+                return [word]
+        chunks.append(current)
+        return chunks
 
-        wrapped_text = "\n".join(lines)
+    def wrap_text(font: ImageFont.FreeTypeFont) -> str:
+        lines = []
+        current_line = ""
+        for word in text.split():
+            word_width = text_width(word, font)
+            if word_width > max_w:
+                chunks = split_long_word(word, font)
+                if len(chunks) > 1:
+                    if current_line:
+                        lines.append(current_line)
+                        current_line = ""
+                    lines.extend(chunks[:-1])
+                    current_line = chunks[-1]
+                    continue
+
+            candidate = f"{current_line} {word}".strip()
+            if current_line and text_width(candidate, font) > max_w:
+                lines.append(current_line)
+                current_line = word
+            else:
+                current_line = candidate
+        if current_line:
+            lines.append(current_line)
+        return "\n".join(lines)
+
+    for font_size in range(44, 7, -2):
+        font = ImageFont.truetype(font_path, size=font_size)
+        wrapped_text = wrap_text(font)
         text_bbox = draw.multiline_textbbox((0, 0), wrapped_text, font=font, align="center", spacing=4)
         text_w = text_bbox[2] - text_bbox[0]
         text_h = text_bbox[3] - text_bbox[1]
@@ -89,9 +158,10 @@ def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: i
         if text_w <= max_w and text_h <= max_h:
             return wrapped_text, font, text_w, text_h
 
-    # Fall back to the smallest font size
-    font = ImageFont.truetype(font_path, size=12)
-    return text, font, max_w, max_h
+    font = ImageFont.truetype(font_path, size=8)
+    wrapped_text = wrap_text(font)
+    text_bbox = draw.multiline_textbbox((0, 0), wrapped_text, font=font, align="center", spacing=4)
+    return wrapped_text, font, text_bbox[2] - text_bbox[0], text_bbox[3] - text_bbox[1]
 
 
 def scale_polygon(points: object, width: int, height: int) -> list[tuple[int, int]] | None:
@@ -112,7 +182,109 @@ def scale_polygon(points: object, width: int, height: int) -> list[tuple[int, in
     return scaled_points
 
 
-def process_image(image_path: Path, output_path: Path):
+def smooth_polygon(points: list[tuple[int, int]], samples_per_edge: int = 4) -> list[tuple[int, int]]:
+    """Interpolate sparse contour vertices to reduce angular fill-mask edges."""
+    if len(points) < 3:
+        return points
+
+    smoothed_points = []
+    point_count = len(points)
+    for index in range(point_count):
+        x0, y0 = points[(index - 1) % point_count]
+        x1, y1 = points[index]
+        x2, y2 = points[(index + 1) % point_count]
+        x3, y3 = points[(index + 2) % point_count]
+        for sample in range(samples_per_edge):
+            t = sample / samples_per_edge
+            t_squared = t * t
+            t_cubed = t_squared * t
+            x = 0.5 * (
+                2 * x1
+                + (-x0 + x2) * t
+                + (2 * x0 - 5 * x1 + 4 * x2 - x3) * t_squared
+                + (-x0 + 3 * x1 - 3 * x2 + x3) * t_cubed
+            )
+            y = 0.5 * (
+                2 * y1
+                + (-y0 + y2) * t
+                + (2 * y0 - 5 * y1 + 4 * y2 - y3) * t_squared
+                + (-y0 + 3 * y1 - 3 * y2 + y3) * t_cubed
+            )
+            smoothed_points.append((round(x), round(y)))
+    return smoothed_points
+
+
+def parse_json_response(raw_response: str):
+    raw_json = raw_response.strip()
+    if raw_json.startswith("```"):
+        raw_json = raw_json.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(raw_json)
+
+
+def proofread_translations(balloons: list[dict[str, object]]) -> None:
+    if PROOFREAD_PROMPT is None:
+        raise RuntimeError("Proofreading requires proofread_prompt in config.json")
+
+    entries = []
+    for index, balloon in enumerate(balloons):
+        translation = balloon.get("translation")
+        if not isinstance(translation, str) or not translation.strip():
+            continue
+        original_text = balloon.get("original_text")
+        entries.append({
+            "id": index,
+            "original_text": original_text if isinstance(original_text, str) else "",
+            "translation": translation,
+        })
+
+    if not entries:
+        return
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        temperature=TEMPERATURE,
+        messages=[
+            {"role": "system", "content": PROOFREAD_PROMPT},
+            {
+                "role": "user",
+                "content": json.dumps(entries, ensure_ascii=False),
+            },
+        ],
+        **REASONING_REQUEST_OPTIONS,
+    )
+    raw_response = response.choices[0].message.content
+    if not isinstance(raw_response, str) or not raw_response.strip():
+        raise ValueError("Proofreading model returned an empty response")
+    try:
+        reviewed = parse_json_response(raw_response)
+    except json.JSONDecodeError as error:
+        raise ValueError("Proofreading model returned invalid JSON") from error
+
+    if not isinstance(reviewed, list):
+        raise ValueError("Proofreading response must be a JSON array")
+
+    expected_ids = {entry["id"] for entry in entries}
+    revisions = {}
+    for item in reviewed:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("id")) is not int
+            or item["id"] not in expected_ids
+            or not isinstance(item.get("translation"), str)
+            or not item["translation"].strip()
+            or item["id"] in revisions
+        ):
+            raise ValueError("Proofreading response contains an invalid or duplicate item")
+        revisions[item["id"]] = item["translation"].strip()
+
+    if revisions.keys() != expected_ids:
+        raise ValueError("Proofreading response did not return every translation")
+
+    for index, translation in revisions.items():
+        balloons[index]["translation"] = translation
+
+
+def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     raw_img = Image.open(image_path).convert("RGB")
     
     # 1. Resize the page to the iPad 10 Retina resolution
@@ -124,7 +296,7 @@ def process_image(image_path: Path, output_path: Path):
 
     response = client.chat.completions.create(
         model=MODEL,
-        temperature=0.1,
+        temperature=TEMPERATURE,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -135,18 +307,26 @@ def process_image(image_path: Path, output_path: Path):
                 ],
             },
         ],
+        **REASONING_REQUEST_OPTIONS,
     )
 
-    raw_json = response.choices[0].message.content.strip()
-    if raw_json.startswith("```"):
-        raw_json = raw_json.split("\n", 1)[1].rsplit("```", 1)[0]
-
+    raw_json = response.choices[0].message.content
+    if not isinstance(raw_json, str):
+        ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
+        return
     try:
-        balloons = json.loads(raw_json)
+        balloons = parse_json_response(raw_json)
     except json.JSONDecodeError:
         # If no text is found or parsing fails, save the resized page
         ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
         return
+
+    if not isinstance(balloons, list) or not all(isinstance(item, dict) for item in balloons):
+        ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
+        return
+    if proofread:
+        print("Proofreading page translations...")
+        proofread_translations(balloons)
 
     draw = ImageDraw.Draw(ipad_img)
 
@@ -172,31 +352,40 @@ def process_image(image_path: Path, output_path: Path):
             continue
 
         bubble_polygon = scale_polygon(b.get("bubble_polygon"), orig_w, orig_h)
-        fill_margin = max(2, round(min(box_w, box_h) * 0.05))
-        feather_radius = max(1.0, min(box_w, box_h) * 0.01)
-        padding = fill_margin + ceil(feather_radius * 3)
-        fill_x1 = max(0, px1 - padding)
-        fill_y1 = max(0, py1 - padding)
-        fill_x2 = min(orig_w, px2 + padding)
-        fill_y2 = min(orig_h, py2 + padding)
-        fill_mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
-        mask_draw = ImageDraw.Draw(fill_mask)
-        if bubble_polygon is None:
+        if bubble_polygon is not None:
+            bubble_polygon = smooth_polygon(bubble_polygon)
+            fill_x1, fill_y1, fill_x2, fill_y2 = px1, py1, px2, py2
+            fill_mask = Image.new("L", (box_w, box_h), 0)
+            mask_draw = ImageDraw.Draw(fill_mask)
+            mask_draw.polygon(
+                [(x - px1, y - py1) for x, y in bubble_polygon],
+                fill=255,
+            )
+            if fill_mask.getbbox() is None:
+                continue
+            fill_margin = max(2, round(min(box_w, box_h) * 0.05))
+            fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(fill_margin * 0.7))
+            fill_mask = fill_mask.point(lambda value: 255 if value >= 16 else 0)
+            feather_radius = max(1.0, min(box_w, box_h) * 0.015)
+            feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+            fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
+        else:
+            feather_radius = max(1.0, min(box_w, box_h) * 0.015)
+            padding = ceil(feather_radius * 3)
+            fill_x1 = max(0, px1 - padding)
+            fill_y1 = max(0, py1 - padding)
+            fill_x2 = min(orig_w, px2 + padding)
+            fill_y2 = min(orig_h, py2 + padding)
+            fill_mask = Image.new("L", (fill_x2 - fill_x1, fill_y2 - fill_y1), 0)
+            mask_draw = ImageDraw.Draw(fill_mask)
             mask_draw.rectangle(
                 (px1 - fill_x1, py1 - fill_y1, px2 - fill_x1, py2 - fill_y1),
                 fill=255,
             )
-        else:
-            mask_draw.polygon(
-                [(x - fill_x1, y - fill_y1) for x, y in bubble_polygon],
-                fill=255,
-            )
+            feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+            fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
         if fill_mask.getbbox() is None:
             continue
-        fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(fill_margin * 0.7))
-        fill_mask = fill_mask.point(lambda value: 255 if value >= 16 else 0)
-        feathered_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
-        fill_mask = ImageChops.lighter(fill_mask, feathered_mask)
 
         # Fit and center the translated text inside the box
         wrapped_text, font, text_w, text_h = wrap_and_fit_text(draw, translation, box_w, box_h, FONT_PATH)
@@ -217,7 +406,7 @@ def process_image(image_path: Path, output_path: Path):
 
     ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
 
-def translate_cbz(cbz_path: str, output_directory: Path):
+def translate_cbz(cbz_path: str, output_directory: Path, proofread: bool = False):
     valid_exts = {".jpg", ".jpeg", ".png", ".webp"}
     page_times = []
     try:
@@ -231,31 +420,31 @@ def translate_cbz(cbz_path: str, output_directory: Path):
             ])
 
             for idx, img_path in enumerate(images, 1):
-                print(f"[{idx}/{len(images)}] Traduzione {img_path.name}...")
+                print(f"[{idx}/{len(images)}] Translating {img_path.name}...")
                 out_file = output_directory / f"{idx:04d}.jpg"
                 started_at = time.perf_counter()
                 try:
-                    process_image(img_path, out_file)
+                    process_image(img_path, out_file, proofread=proofread)
                 except Exception:
                     elapsed = time.perf_counter() - started_at
                     page_times.append(elapsed)
-                    print(f"[{idx}/{len(images)}] Tempo pagina: {elapsed:.2f} s (errore)")
+                    print(f"[{idx}/{len(images)}] Page time: {elapsed:.2f} s (failed)")
                     raise
                 elapsed = time.perf_counter() - started_at
                 page_times.append(elapsed)
-                print(f"[{idx}/{len(images)}] Tempo pagina: {elapsed:.2f} s")
+                print(f"[{idx}/{len(images)}] Page time: {elapsed:.2f} s")
 
     finally:
         if page_times:
             total_time = sum(page_times)
             average_time = total_time / len(page_times)
             print(
-                f"Recap: {len(page_times)} pagine tentate | "
-                f"media: {average_time:.2f} s/pagina | "
-                f"totale: {total_time:.2f} s"
+                f"Summary: {len(page_times)} pages attempted | "
+                f"average: {average_time:.2f} s/page | "
+                f"total: {total_time:.2f} s"
             )
         else:
-            print("Recap: nessuna pagina tradotta.")
+            print("Summary: no pages translated.")
 
 def get_output_path(input_path: Path, output_path: Path | None = None) -> Path:
     if output_path is not None:
@@ -263,14 +452,20 @@ def get_output_path(input_path: Path, output_path: Path | None = None) -> Path:
     return input_path.with_name(f"{input_path.stem} [{TARGET_LANGUAGE}]{input_path.suffix}")
 
 
-def translate_to_output(input_path: Path, output_path: Path) -> None:
-    with tempfile.TemporaryDirectory(
+def translate_to_output(
+    input_path: Path,
+    output_path: Path,
+    keep_temp: bool = False,
+    proofread: bool = False,
+) -> None:
+    temporary_pages = Path(tempfile.mkdtemp(
         dir=output_path.parent,
         prefix=f".{output_path.stem}.pages.",
-    ) as temporary_directory:
-        temporary_pages = Path(temporary_directory)
-        print(f"Directory temporanea delle pagine: {temporary_pages}")
-        translate_cbz(str(input_path), temporary_pages)
+    ))
+    print(f"Temporary page directory: {temporary_pages}")
+
+    try:
+        translate_cbz(str(input_path), temporary_pages, proofread=proofread)
 
         with tempfile.NamedTemporaryFile(
             dir=output_path.parent,
@@ -281,13 +476,18 @@ def translate_to_output(input_path: Path, output_path: Path) -> None:
             temporary_archive = Path(temp_file.name)
 
         try:
-            print("Compressione del CBZ...")
+            print("Creating CBZ archive...")
             with zipfile.ZipFile(temporary_archive, "w", zipfile.ZIP_DEFLATED) as zf_out:
                 for out_img in sorted(temporary_pages.glob("*.jpg")):
                     zf_out.write(out_img, arcname=out_img.name)
             os.replace(temporary_archive, output_path)
         finally:
             temporary_archive.unlink(missing_ok=True)
+    finally:
+        if keep_temp:
+            print(f"Keeping temporary directory: {temporary_pages}")
+        else:
+            shutil.rmtree(temporary_pages)
 
 
 def main() -> int:
@@ -299,7 +499,20 @@ def main() -> int:
         action="store_true",
         help="replace the input file only after successful generation",
     )
+    parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="keep the temporary page directory for inspection, including after a failure",
+    )
+    parser.add_argument(
+        "--proofread",
+        action="store_true",
+        help="run an additional proofreading pass on each page",
+    )
     args = parser.parse_args()
+
+    if args.proofread and PROOFREAD_PROMPT is None:
+        parser.error("--proofread requires proofread_prompt in config.json")
 
     if not args.input.is_file():
         parser.error(f"input file does not exist: {args.input}")
@@ -314,7 +527,12 @@ def main() -> int:
             parser.error("input and output must differ unless --in-place is specified")
 
     try:
-        translate_to_output(args.input, output_path)
+        translate_to_output(
+            args.input,
+            output_path,
+            keep_temp=args.keep_temp,
+            proofread=args.proofread,
+        )
     except Exception as error:
         parser.exit(1, f"Translation failed: {error}\n")
 
