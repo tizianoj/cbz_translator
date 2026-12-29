@@ -81,11 +81,79 @@ def resize_for_ipad(img: Image.Image) -> Image.Image:
     target_height = int(h * ratio)
     return img.resize((target_width, target_height), Image.Resampling.LANCZOS)
 
-def encode_for_vlm(img: Image.Image, size: int = VLM_INPUT_SIZE) -> str:
-    img_sq = img.resize((size, size), Image.Resampling.LANCZOS)
+def encode_for_vlm(
+    img: Image.Image,
+    size: int = VLM_INPUT_SIZE,
+) -> tuple[str, tuple[int, int, int, int]]:
+    scale = min(size / img.width, size / img.height)
+    content_width = round(img.width * scale)
+    content_height = round(img.height * scale)
+    offset_x = (size - content_width) // 2
+    offset_y = (size - content_height) // 2
+    img_sq = Image.new("RGB", (size, size), "white")
+    img_sq.paste(
+        img.resize((content_width, content_height), Image.Resampling.LANCZOS),
+        (offset_x, offset_y),
+    )
     buf = io.BytesIO()
     img_sq.save(buf, format="JPEG", quality=88)
-    return base64.b64encode(buf.getvalue()).decode("utf-8")
+    image_data = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return image_data, (offset_x, offset_y, content_width, content_height)
+
+
+def remap_balloon_coordinates(
+    balloon: dict[str, object],
+    content_box: tuple[int, int, int, int],
+    canvas_size: int = VLM_INPUT_SIZE,
+) -> None:
+    offset_x, offset_y, content_width, content_height = content_box
+
+    def map_axis(value: int | float, offset: int, extent: int) -> int:
+        canvas_position = value * canvas_size / 1000
+        return round((canvas_position - offset) * 1000 / extent)
+
+    bbox = balloon.get("bbox_2d")
+    if (
+        not isinstance(bbox, list)
+        or len(bbox) != 4
+        or any(type(value) not in (int, float) for value in bbox)
+    ):
+        balloon.pop("bbox_2d", None)
+        return
+
+    x1, y1, x2, y2 = bbox
+    mapped_bbox = [
+        max(0, min(1000, map_axis(x1, offset_x, content_width))),
+        max(0, min(1000, map_axis(y1, offset_y, content_height))),
+        max(0, min(1000, map_axis(x2, offset_x, content_width))),
+        max(0, min(1000, map_axis(y2, offset_y, content_height))),
+    ]
+    if mapped_bbox[2] <= mapped_bbox[0] or mapped_bbox[3] <= mapped_bbox[1]:
+        balloon.pop("bbox_2d", None)
+        return
+    balloon["bbox_2d"] = mapped_bbox
+
+    polygon = balloon.get("bubble_polygon")
+    if polygon is None:
+        return
+    if not isinstance(polygon, list) or len(polygon) < 3:
+        balloon["bubble_polygon"] = None
+        return
+
+    mapped_polygon = []
+    for point in polygon:
+        if (
+            not isinstance(point, list)
+            or len(point) != 2
+            or any(type(value) not in (int, float) for value in point)
+        ):
+            balloon["bubble_polygon"] = None
+            return
+        x, y = point
+        mapped_x = max(0, min(1000, map_axis(x, offset_x, content_width)))
+        mapped_y = max(0, min(1000, map_axis(y, offset_y, content_height)))
+        mapped_polygon.append([mapped_x, mapped_y])
+    balloon["bubble_polygon"] = mapped_polygon
 
 def wrap_and_fit_text(draw: ImageDraw.ImageDraw, text: str, box_w: int, box_h: int, font_path: str):
     """Find the largest font size that fits the text inside the box."""
@@ -214,6 +282,78 @@ def smooth_polygon(points: list[tuple[int, int]], samples_per_edge: int = 4) -> 
     return smoothed_points
 
 
+def detect_white_balloon_region(
+    image: Image.Image,
+    text_box: tuple[int, int, int, int],
+) -> tuple[int, int, int, int, Image.Image] | None:
+    x1, y1, x2, y2 = text_box
+    box_width, box_height = x2 - x1, y2 - y1
+    padding = max(24, round(min(box_width, box_height) * 0.55))
+    crop_x1, crop_y1 = max(0, x1 - padding), max(0, y1 - padding)
+    crop_x2, crop_y2 = min(image.width, x2 + padding), min(image.height, y2 + padding)
+    grayscale = image.crop((crop_x1, crop_y1, crop_x2, crop_y2)).convert("L")
+    text_region = grayscale.crop(
+        (x1 - crop_x1, y1 - crop_y1, x2 - crop_x1, y2 - crop_y1)
+    )
+
+    text_pixels = text_region.load()
+    seed = None
+    brightest_pixel = 224
+    for y in range(text_region.height):
+        for x in range(text_region.width):
+            brightness = text_pixels[x, y]
+            if brightness > brightest_pixel:
+                brightest_pixel = brightness
+                seed = (x + x1 - crop_x1, y + y1 - crop_y1)
+    if seed is None:
+        return None
+
+    light_pixels = grayscale.point(lambda value: 255 if value >= 225 else 0)
+    component = light_pixels.copy()
+    ImageDraw.floodfill(component, seed, 128)
+    component_mask = component.point(lambda value: 255 if value == 128 else 0)
+    component_bounds = component_mask.getbbox()
+    if (
+        component_bounds is None
+        or component_bounds[0] == 0
+        or component_bounds[1] == 0
+        or component_bounds[2] >= grayscale.width
+        or component_bounds[3] >= grayscale.height
+    ):
+        return None
+
+    exterior = ImageChops.invert(component_mask)
+    for x in range(exterior.width):
+        if exterior.getpixel((x, 0)) == 255:
+            ImageDraw.floodfill(exterior, (x, 0), 128)
+        if exterior.getpixel((x, exterior.height - 1)) == 255:
+            ImageDraw.floodfill(exterior, (x, exterior.height - 1), 128)
+    for y in range(exterior.height):
+        if exterior.getpixel((0, y)) == 255:
+            ImageDraw.floodfill(exterior, (0, y), 128)
+        if exterior.getpixel((exterior.width - 1, y)) == 255:
+            ImageDraw.floodfill(exterior, (exterior.width - 1, y), 128)
+
+    enclosed_holes = exterior.point(lambda value: 255 if value == 255 else 0)
+    balloon_mask = ImageChops.lighter(component_mask, enclosed_holes)
+    mask_bounds = balloon_mask.getbbox()
+    if mask_bounds is None:
+        return None
+    mask_width = mask_bounds[2] - mask_bounds[0]
+    mask_height = mask_bounds[3] - mask_bounds[1]
+    mask_area = sum(balloon_mask.histogram()[1:])
+    text_box_area = box_width * box_height
+    if (
+        mask_width < box_width * 0.6
+        or mask_height < box_height * 0.6
+        or mask_area < text_box_area * 0.3
+        or mask_area > text_box_area * 4
+    ):
+        return None
+
+    return crop_x1, crop_y1, crop_x2, crop_y2, balloon_mask
+
+
 def parse_json_response(raw_response: str):
     raw_json = raw_response.strip()
     if raw_json.startswith("```"):
@@ -292,7 +432,7 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     orig_w, orig_h = ipad_img.size
 
     # 2. Create a reduced square copy for Qwen3-VL
-    b64_img = encode_for_vlm(ipad_img)
+    b64_img, content_box = encode_for_vlm(ipad_img)
 
     response = client.chat.completions.create(
         model=MODEL,
@@ -324,6 +464,8 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
     if not isinstance(balloons, list) or not all(isinstance(item, dict) for item in balloons):
         ipad_img.save(output_path, format="JPEG", quality=92, optimize=True)
         return
+    for balloon in balloons:
+        remap_balloon_coordinates(balloon, content_box)
     if proofread:
         print("Proofreading page translations...")
         proofread_translations(balloons)
@@ -352,7 +494,14 @@ def process_image(image_path: Path, output_path: Path, proofread: bool = False):
             continue
 
         bubble_polygon = scale_polygon(b.get("bubble_polygon"), orig_w, orig_h)
-        if bubble_polygon is not None:
+        segmented_region = detect_white_balloon_region(
+            ipad_img, (px1, py1, px2, py2)
+        )
+        if segmented_region is not None:
+            fill_x1, fill_y1, fill_x2, fill_y2, fill_mask = segmented_region
+            feather_radius = max(1.0, min(box_w, box_h) * 0.01)
+            fill_mask = fill_mask.filter(ImageFilter.GaussianBlur(feather_radius))
+        elif bubble_polygon is not None:
             bubble_polygon = smooth_polygon(bubble_polygon)
             fill_x1, fill_y1, fill_x2, fill_y2 = px1, py1, px2, py2
             fill_mask = Image.new("L", (box_w, box_h), 0)
